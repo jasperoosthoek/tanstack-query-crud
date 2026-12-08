@@ -1,8 +1,10 @@
-import type { QueryClient } from '@tanstack/react-query';
-import type { InvalidatesConfig, InvalidationTarget } from './types';
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { scopedFilters } from './scope';
+import type { InvalidatesConfig, InvalidationTarget, ResourceScope } from './types';
 
 /**
- * Runs the declarative invalidation for a mutation.
+ * Runs the declarative invalidation for a mutation, within the scope of
+ * the call that caused it (cross-resource targets included).
  *
  * Behavior:
  * - `undefined` or `'all'` -> invalidate everything for this resource
@@ -20,10 +22,13 @@ export function runInvalidation(
   queryClient: QueryClient,
   resourceName: string,
   invalidates: InvalidatesConfig | undefined,
+  scope?: ResourceScope,
 ): void {
+  const run = (key: QueryKey) => queryClient.invalidateQueries(scopedFilters(key, scope));
+
   // Default: invalidate everything for this resource.
   if (invalidates === undefined || invalidates === 'all') {
-    queryClient.invalidateQueries({ queryKey: [resourceName] });
+    run([resourceName]);
     return;
   }
 
@@ -33,36 +38,22 @@ export function runInvalidation(
   }
 
   for (const target of invalidates) {
-    invalidateTarget(queryClient, resourceName, target);
+    run(targetKey(resourceName, target));
   }
 }
 
-function invalidateTarget(
-  queryClient: QueryClient,
-  resourceName: string,
-  target: InvalidationTarget,
-): void {
+function targetKey(resourceName: string, target: InvalidationTarget): QueryKey {
   if (typeof target === 'string') {
     // Same-resource string target
-    if (target === 'all') {
-      queryClient.invalidateQueries({ queryKey: [resourceName] });
-    } else {
-      queryClient.invalidateQueries({ queryKey: [resourceName, target] });
-    }
-    return;
+    return target === 'all' ? [resourceName] : [resourceName, target];
   }
 
   if (Array.isArray(target)) {
     // Cross-resource with specific key: [ResourceRef, StringTarget]
     const [ref, kind] = target;
-    if (kind === 'all') {
-      queryClient.invalidateQueries({ queryKey: [ref.name] });
-    } else {
-      queryClient.invalidateQueries({ queryKey: [ref.name, kind] });
-    }
-    return;
+    return kind === 'all' ? [ref.name] : [ref.name, kind];
   }
 
   // Bare resource reference: invalidate all its queries
-  queryClient.invalidateQueries({ queryKey: [target.name] });
+  return [target.name];
 }

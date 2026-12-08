@@ -1,15 +1,26 @@
 export { createResource } from './createResource';
 export type {
   DetailQueryOptions,
+  ExecutionOptions,
+  FetchOptions,
   FindHelper,
   ListQueryOptions,
   ListResult,
   PaginatedListResult,
+  RequestOptions,
   Resource,
+  ResourceKeys,
   SingleQueryOptions,
   UsePaginatedListOptions,
   UsePaginatedListResult,
 } from './createResource';
+
+// Typed definitions: custom actions with their own result, named reads
+export { action, query } from './definitions';
+
+// Scopes: one cache partition per user or tenant
+export { ResourceScopeProvider, scopedKey, useResourceScope } from './scope';
+export type { ResourceScopeProviderProps } from './scope';
 
 export { createAxiosCaller } from './adapters/axios';
 
@@ -34,14 +45,18 @@ export { useResourceUtils } from './useResourceUtils';
 export type { ResourceUtils } from './useResourceUtils';
 
 export type {
+  ActionDefinition,
   Actions,
   Caller,
   CallerConfig,
+  CallerResponse,
   CreateConfig,
   CustomActionConfig,
   CustomActionMethod,
   CustomActions,
+  DefinitionTypes,
   DeleteConfig,
+  FullResponse,
   GetConfig,
   GetListConfig,
   GetSingleConfig,
@@ -50,10 +65,16 @@ export type {
   InvalidatesConfig,
   InvalidationStringTarget,
   InvalidationTarget,
+  NamedQueries,
+  NamedQueryConfig,
   Pagination,
   PaginationConfig,
+  QueryDefinition,
+  QueryMethod,
+  RequestShape,
   ResourceCallerConfig,
   ResourceConfig,
   ResourceRef,
+  ResourceScope,
   UpdateConfig,
 } from './types';

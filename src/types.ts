@@ -37,9 +37,53 @@ export type CallerConfig = {
   params?: Record<string, any>;
   data?: any;
   signal?: AbortSignal;
+  /** How to read the body; omitted: the caller's default (JSON). */
+  responseType?: 'json' | 'text' | 'blob';
+  /** Which statuses resolve; omitted: the caller's default (2xx). */
+  validateStatus?: (status: number) => boolean;
 };
 
-export type Caller = (config: CallerConfig) => Promise<{ data: any }>;
+/**
+ * What a caller answers. `status` and `headers` are optional: a caller
+ * that reports only `data` works for every definition that doesn't ask
+ * for `response: 'full'`.
+ */
+export type CallerResponse = {
+  data: any;
+  status?: number;
+  headers?: Record<string, string>;
+};
+
+export type Caller = (config: CallerConfig) => Promise<CallerResponse>;
+
+/** What a definition with `response: 'full'` answers. Header names are lower case. */
+export type FullResponse<TData> = {
+  data: TData;
+  status: number;
+  headers: Record<string, string>;
+};
+
+// -- Scopes --------------------------------------------------------
+
+/**
+ * A user, tenant or other partition of the cache. Must be serializable
+ * like any query key part. See `ResourceScopeProvider`.
+ */
+export type ResourceScope = string | number | { [key: string]: unknown };
+
+/** Per-request options shared by custom actions and named reads. */
+export type RequestShape<TVariables> = {
+  /** Request headers, fixed or from the variables (`(v) => ({ 'If-None-Match': v.etag })`). */
+  headers?: Record<string, string> | ((variables: TVariables) => Record<string, string>);
+  responseType?: 'json' | 'text' | 'blob';
+  validateStatus?: (status: number) => boolean;
+  /**
+   * `'full'`: the hook, `run`, `fetch` and `request` answer
+   * `{ data, status, headers }` instead of the data. Needs a caller that
+   * reports `status` (the axios caller does); else the call rejects.
+   */
+  response?: 'data' | 'full';
+};
 
 // -- Invalidation targets ------------------------------------------
 
@@ -237,7 +281,8 @@ export type CustomActionConfig<D = any, TData = any, TOnMutateResult = unknown> 
   method: CustomActionMethod;
   /** Cache sync strategy - see {@link InvalidatesConfig}. */
   invalidates?: InvalidatesConfig;
-} & MutationPrepare<D>
+} & RequestShape<D>
+  & MutationPrepare<D>
   & MutationCallbacks<TData, D, TOnMutateResult>
   & MutationTQOptions<TData, D>;
 
@@ -250,6 +295,41 @@ export type InferActionData<A> =
   : A extends { prepare: (data: infer D, ...args: any[]) => any } ? D
   : any;
 
+/**
+ * The types `action<V, R>()` and `query<P, R>()` record on a definition:
+ * the variables (or params) and what the hook, `run`, `fetch` and
+ * `request` answer. Type-only: nothing is stored at runtime.
+ */
+export type DefinitionTypes<TVariables, TResult> = {
+  readonly __types: { variables: TVariables; result: TResult };
+};
+
+export type ActionDefinition<V, R> = CustomActionConfig<V, R> & DefinitionTypes<V, R>;
+
+// -- Named reads ---------------------------------------------------
+
+export type QueryMethod = 'get' | 'post';
+
+export type NamedQueryConfig<P = any, R = any> = {
+  /** Default `'get'`; `'post'` for a read the backend serves as POST. */
+  method?: QueryMethod;
+  path: string | ((params: P) => string);
+  /** The query string. Default: the params for GET, none for POST. */
+  params?: (params: P) => Record<string, any> | undefined;
+  /** The body (POST). Default: the params for POST, none for GET. */
+  data?: (params: P) => unknown;
+  /** The complete identity of the read. Default: `[name, queryName, params]`. */
+  key?: (params: P) => readonly unknown[];
+} & RequestShape<P>
+  & QueryCallbacks
+  & QueryTQOptions<R>;
+
+export type NamedQueries = {
+  [name: string]: NamedQueryConfig<any, any>;
+};
+
+export type QueryDefinition<P, R> = NamedQueryConfig<P, R> & DefinitionTypes<P, R>;
+
 // -- Resource config -----------------------------------------------
 
 export type ResourceCallerConfig =
@@ -261,6 +341,8 @@ export type ResourceConfig<T> = {
   route: string;
   actions?: Actions<T>;
   customActions?: CustomActions;
+  /** Reads with parameters: one `use<Name>(params, options)` hook each, plus `fetch` and `request`. */
+  queries?: NamedQueries;
   /**
    * Opt in to attaching SSR helpers (prefetchList, fetchList, listOptions,
    * etc.) as public methods on the resource. Default false to keep the

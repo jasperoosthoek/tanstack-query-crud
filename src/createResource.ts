@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  MutationObserver,
   useQuery,
   useMutation,
   useQueryClient,
   type MutationFunctionContext,
+  type MutationOptions,
   type QueryClient,
   type UseQueryResult,
   type UseMutationResult,
@@ -19,23 +21,29 @@ import {
   updateAllLists,
 } from './cache';
 import { runInvalidation } from './invalidation';
+import { scopedKey, useResourceScope, useScopeBinding, type ScopeBinding } from './scope';
 import type {
   Caller,
   CreateConfig,
   CustomActionConfig,
   DeleteConfig,
+  FullResponse,
   GetListConfig,
+  HttpMethod,
   InferActionData,
   InvalidatesConfig,
   InvalidationTarget,
   MutationCallbacks,
   MutationPrepare,
+  NamedQueryConfig,
   Pagination,
   PaginationConfig,
   QueryCallbacks,
   QueryTQOptions,
+  RequestShape,
   ResourceConfig,
   ResourceOnError,
+  ResourceScope,
   UpdateConfig,
 } from './types';
 
@@ -96,7 +104,78 @@ type CreateHook<T>   = () => UseMutationResult<T, Error, Partial<T>>;
 type UpdateHook<T>   = () => UseMutationResult<T, Error, Partial<T>>;
 type DeleteHook<T>   = () => UseMutationResult<void, Error, Partial<T>>;
 
-type CustomActionHook<T, A> = () => UseMutationResult<T, Error, InferActionData<A>>;
+// A definition made with action<V, R>() / query<P, R>() carries its types;
+// one written as a plain object is typed as in 0.1.x.
+type DefinitionVariables<A> = A extends { __types: { variables: infer V } } ? V : InferActionData<A>;
+type ActionResult<T, A> = A extends { __types: { result: infer R } }
+  ? R
+  : A extends { response: 'full' } ? FullResponse<T> : T;
+type QueryParams<Q> = Q extends { __types: { variables: infer P } } ? P : any;
+type QueryResult<Q> = Q extends { __types: { result: infer R } }
+  ? R
+  : Q extends { response: 'full' } ? FullResponse<unknown> : unknown;
+
+type CustomActionHook<T, A> = () => UseMutationResult<ActionResult<T, A>, Error, DefinitionVariables<A>>;
+
+// Params are optional when a read takes none (void) or is untyped (any).
+type NamedQueryHook<Q> = [QueryParams<Q>] extends [void]
+  ? (params?: QueryParams<Q>, options?: QueryTQOptions<QueryResult<Q>>) => UseQueryResult<QueryResult<Q>, Error>
+  : (params: QueryParams<Q>, options?: QueryTQOptions<QueryResult<Q>>) => UseQueryResult<QueryResult<Q>, Error>;
+
+// -- Execution outside components ------------------------------------
+
+/** `run.<action>(queryClient, variables, { scope })`. */
+export type ExecutionOptions = { scope?: ResourceScope };
+/** `fetch.<query>(queryClient, params, { scope, signal })`. */
+export type FetchOptions = { scope?: ResourceScope; signal?: AbortSignal };
+/** `request.<action or query>(variables, { signal })`: touches no cache, so takes no scope. */
+export type RequestOptions = { signal?: AbortSignal };
+
+type CustomActionsOf<C> = C extends { customActions: infer CA } ? CA : {};
+type QueriesOf<C> = C extends { queries: infer Q } ? Q : {};
+
+type RunMap<T, C> = {
+  [K in keyof CustomActionsOf<C> & string]: (
+    queryClient: QueryClient,
+    variables: DefinitionVariables<CustomActionsOf<C>[K]>,
+    options?: ExecutionOptions,
+  ) => Promise<ActionResult<T, CustomActionsOf<C>[K]>>;
+};
+
+type FetchMap<C> = {
+  [K in keyof QueriesOf<C> & string]: (
+    queryClient: QueryClient,
+    params: QueryParams<QueriesOf<C>[K]>,
+    options?: FetchOptions,
+  ) => Promise<QueryResult<QueriesOf<C>[K]>>;
+};
+
+type RequestMap<T, C> = {
+  [K in keyof CustomActionsOf<C> & string]: (
+    variables: DefinitionVariables<CustomActionsOf<C>[K]>,
+    options?: RequestOptions,
+  ) => Promise<ActionResult<T, CustomActionsOf<C>[K]>>;
+} & {
+  [K in keyof QueriesOf<C> & string]: (
+    params: QueryParams<QueriesOf<C>[K]>,
+    options?: RequestOptions,
+  ) => Promise<QueryResult<QueriesOf<C>[K]>>;
+};
+
+/** The resource's cache keys, so consumers never spell a key layout by hand. */
+export type ResourceKeys<C> = {
+  /** All of the resource's keys (the prefix every other key starts with). */
+  all: (scope?: ResourceScope) => QueryKey;
+  /** A list's key; pagination defaults are applied as `useList` does. */
+  list: (params?: Record<string, any>, scope?: ResourceScope) => QueryKey;
+  detail: (id: string | number, scope?: ResourceScope) => QueryKey;
+  single: (scope?: ResourceScope) => QueryKey;
+  query: <K extends keyof QueriesOf<C> & string>(
+    name: K,
+    params: QueryParams<QueriesOf<C>[K]>,
+    scope?: ResourceScope,
+  ) => QueryKey;
+};
 
 // -- SSR helper types ---------------------------------------------
 // Query options shape returned by *Options helpers - compatible with
@@ -121,17 +200,17 @@ export type SingleQueryOptions<T> = {
   queryFn: (ctx: { signal: AbortSignal }) => Promise<T>;
 };
 
-type ListOptionsHelper<T>   = (params?: Record<string, any>) => ListQueryOptions<T>;
-type DetailOptionsHelper<T> = (id: string | number) => DetailQueryOptions<T>;
-type SingleOptionsHelper<T> = () => SingleQueryOptions<T>;
+type ListOptionsHelper<T>   = (params?: Record<string, any>, scope?: ResourceScope) => ListQueryOptions<T>;
+type DetailOptionsHelper<T> = (id: string | number, scope?: ResourceScope) => DetailQueryOptions<T>;
+type SingleOptionsHelper<T> = (scope?: ResourceScope) => SingleQueryOptions<T>;
 
-type PrefetchListHelper<T>   = (queryClient: QueryClient, params?: Record<string, any>) => Promise<void>;
-type PrefetchGetHelper<T>    = (queryClient: QueryClient, id: string | number) => Promise<void>;
-type PrefetchSingleHelper<T> = (queryClient: QueryClient) => Promise<void>;
+type PrefetchListHelper<T>   = (queryClient: QueryClient, params?: Record<string, any>, scope?: ResourceScope) => Promise<void>;
+type PrefetchGetHelper<T>    = (queryClient: QueryClient, id: string | number, scope?: ResourceScope) => Promise<void>;
+type PrefetchSingleHelper<T> = (queryClient: QueryClient, scope?: ResourceScope) => Promise<void>;
 
-type FetchListHelper<T>   = (queryClient: QueryClient, params?: Record<string, any>) => Promise<T[]>;
-type FetchGetHelper<T>    = (queryClient: QueryClient, id: string | number) => Promise<T>;
-type FetchSingleHelper<T> = (queryClient: QueryClient) => Promise<T>;
+type FetchListHelper<T>   = (queryClient: QueryClient, params?: Record<string, any>, scope?: ResourceScope) => Promise<T[]>;
+type FetchGetHelper<T>    = (queryClient: QueryClient, id: string | number, scope?: ResourceScope) => Promise<T>;
+type FetchSingleHelper<T> = (queryClient: QueryClient, scope?: ResourceScope) => Promise<T>;
 
 // -- usePaginatedList options and result ---------------------------
 
@@ -171,6 +250,13 @@ type CustomActionHooks<T, C> = C extends { customActions: infer CA }
     }
   : {};
 
+type NamedQueryHooks<C> = C extends { queries: infer Q }
+  ? {
+      [K in keyof Q & string as `use${Capitalize<K>}`]:
+        Q[K] extends NamedQueryConfig<any, any> ? NamedQueryHook<Q[K]> : never;
+    }
+  : {};
+
 // -- Detect if getList has pagination configured -------------------
 
 type HasPagination<C> = C extends { actions: { getList: { pagination: object } } }
@@ -186,6 +272,13 @@ type SSREnabled<C> = C extends { ssr: true } ? true : false;
 export type Resource<T, C extends ResourceConfig<T>> = {
   name: C['name'];
   useInvalidate: () => () => void;
+  keys: ResourceKeys<C>;
+  /** Each custom action as a mutation outside components: the hook's callbacks, invalidation and cache updates. */
+  run: RunMap<T, C>;
+  /** Each named read through `queryClient.fetchQuery`: the hook's cache entry. */
+  fetch: FetchMap<C>;
+  /** Each custom action and named read as the bare request: no cache, no callbacks. */
+  request: RequestMap<T, C>;
 }
 & (C['actions'] extends { getList: true | object }
     ? { useInvalidateList: () => () => void }
@@ -229,7 +322,8 @@ export type Resource<T, C extends ResourceConfig<T>> = {
 & (C['actions'] extends { create:    true | object } ? { useCreate: CreateHook<T> } : {})
 & (C['actions'] extends { update:    true | object } ? { useUpdate: UpdateHook<T> } : {})
 & (C['actions'] extends { delete:    true | object } ? { useDelete: DeleteHook<T> } : {})
-& CustomActionHooks<T, C>;
+& CustomActionHooks<T, C>
+& NamedQueryHooks<C>;
 
 // -- Helpers -------------------------------------------------------
 
@@ -297,10 +391,23 @@ const LIBRARY_MUTATION_FIELDS = new Set<string>([
   'onMutate', 'onSuccess', 'onError', 'onSettled',
 ]);
 
+const REQUEST_SHAPE_FIELDS = ['headers', 'responseType', 'validateStatus', 'response'];
+
 const LIBRARY_CUSTOM_ACTION_FIELDS = new Set<string>([
   'path', 'method',
+  ...REQUEST_SHAPE_FIELDS,
   ...Array.from(LIBRARY_MUTATION_FIELDS),
 ]);
+
+const LIBRARY_NAMED_QUERY_FIELDS = new Set<string>([
+  'path', 'method', 'params', 'data', 'key', 'onError',
+  ...REQUEST_SHAPE_FIELDS,
+]);
+
+const hookNameOf = (name: string) => `use${name[0]!.toUpperCase()}${name.slice(1)}`;
+
+const isPlainObject = (value: unknown): value is Record<string, any> =>
+  value != null && typeof value === 'object' && !Array.isArray(value);
 
 function extractTQOptions(
   actionConfig: true | Record<string, unknown> | undefined,
@@ -439,6 +546,77 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
       ? `${config.route}${id}/`
       : `${config.route}/${id}`;
 
+  // -- Keys ----------------------------------------------------------
+  // Every path that touches the cache builds its key here, so a scope is
+  // applied the same way everywhere.
+
+  const namedQueries = config.queries ?? {};
+
+  const namedQueryKey = (queryName: string, params: unknown, scope?: ResourceScope): QueryKey => {
+    const definition = namedQueries[queryName];
+    if (!definition) throw new Error(`${config.name}: no query named "${queryName}"`);
+    return scopedKey(definition.key ? definition.key(params) : [config.name, queryName, params], scope);
+  };
+
+  const keys: ResourceKeys<C> = {
+    all: (scope) => scopedKey([config.name], scope),
+    list: (params, scope) => scopedKey([config.name, 'list', withPaginationDefaults(params, pagConfig)], scope),
+    detail: (id, scope) => scopedKey([config.name, 'detail', id], scope),
+    single: (scope) => scopedKey([config.name, 'single'], scope),
+    query: (queryName, params, scope) => namedQueryKey(queryName, params, scope),
+  };
+
+  // -- Requests of custom actions and named reads ----------------------
+
+  const send = async (
+    label: string,
+    definition: RequestShape<any> & { method: HttpMethod; path: string | ((variables: any) => string) },
+    variables: unknown,
+    data: unknown,
+    params: Record<string, any> | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<unknown> => {
+    const url = typeof definition.path === 'function' ? definition.path(variables) : definition.path;
+    const headers = typeof definition.headers === 'function' ? definition.headers(variables) : definition.headers;
+    const response = await caller({
+      method: definition.method,
+      url,
+      data,
+      params,
+      ...(signal ? { signal } : {}),
+      ...(headers ? { headers } : {}),
+      ...(definition.responseType ? { responseType: definition.responseType } : {}),
+      ...(definition.validateStatus ? { validateStatus: definition.validateStatus } : {}),
+    });
+    if (definition.response !== 'full') return response.data;
+    if (typeof response.status !== 'number') {
+      throw new Error(
+        `${config.name}.${label} asks for response: 'full', but the caller reported no status: ` +
+        'use the axios caller, or a caller that answers { data, status, headers }',
+      );
+    }
+    return { data: response.data, status: response.status, headers: response.headers ?? {} };
+  };
+
+  const requestAction = (name: string, definition: CustomActionConfig, variables: unknown, signal?: AbortSignal) =>
+    send(
+      name,
+      definition,
+      variables,
+      definition.prepare ? definition.prepare(variables) : variables,
+      definition.prepareParams?.(variables),
+      signal,
+    );
+
+  const requestQuery = (name: string, definition: NamedQueryConfig, params: unknown, signal?: AbortSignal) => {
+    const method = definition.method ?? 'get';
+    const wireParams = definition.params
+      ? definition.params(params)
+      : method === 'get' && isPlainObject(params) ? params : undefined;
+    const data = definition.data ? definition.data(params) : method === 'post' ? params : undefined;
+    return send(name, { ...definition, method }, params, data, wireParams, signal);
+  };
+
   // -- listOptions and useList (v0.5: pagination-aware) ------------
   // listOptions is the shared queryOptions builder. useList wraps it
   // for React, and prefetchList/fetchList delegate to queryClient.
@@ -447,11 +625,11 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
       ? getListActionConfig.prepareParams
       : undefined;
 
-  const listOptions: ListOptionsHelper<T> = (params?) => {
+  const listOptions: ListOptionsHelper<T> = (params?, scope?) => {
     const effectiveParams = withPaginationDefaults(params, pagConfig);
     const wireParams = buildWireParams(effectiveParams, pagConfig, listFilterPrepareParams);
     return {
-      queryKey: [config.name, 'list', effectiveParams],
+      queryKey: keys.list(params, scope),
       queryFn: async ({ signal }) => {
         const response = await caller({
           method: 'get',
@@ -469,17 +647,17 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
     };
   };
 
-  const prefetchList: PrefetchListHelper<T> = async (queryClient, params?) => {
-    await queryClient.prefetchQuery(listOptions(params));
+  const prefetchList: PrefetchListHelper<T> = async (queryClient, params?, scope?) => {
+    await queryClient.prefetchQuery(listOptions(params, scope));
   };
 
-  const fetchList: FetchListHelper<T> = async (queryClient, params?) => {
-    const raw = await queryClient.fetchQuery(listOptions(params));
+  const fetchList: FetchListHelper<T> = async (queryClient, params?, scope?) => {
+    const raw = await queryClient.fetchQuery(listOptions(params, scope));
     return pagConfig ? (pagConfig.extractItems(raw) as T[]) : (raw as T[]);
   };
 
   const useList = (params?: Record<string, any>, tqOptions?: Record<string, any>) => {
-    const opts = listOptions(params);
+    const opts = listOptions(params, useResourceScope());
     const effectiveParams = withPaginationDefaults(params, pagConfig);
     const queryCallbacks: QueryCallbacks = narrowActionConfig(
       getListActionConfig as true | QueryCallbacks | undefined,
@@ -593,8 +771,8 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
 
   // -- Standard queries --------------------------------------------
 
-  const detailOptions: DetailOptionsHelper<T> = (id) => ({
-    queryKey: [config.name, 'detail', id],
+  const detailOptions: DetailOptionsHelper<T> = (id, scope?) => ({
+    queryKey: keys.detail(id, scope),
     queryFn: async ({ signal }) => {
       const response = await caller({
         method: 'get',
@@ -606,12 +784,12 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
     enabled: id != null,
   });
 
-  const prefetchGet: PrefetchGetHelper<T> = async (queryClient, id) => {
-    await queryClient.prefetchQuery(detailOptions(id));
+  const prefetchGet: PrefetchGetHelper<T> = async (queryClient, id, scope?) => {
+    await queryClient.prefetchQuery(detailOptions(id, scope));
   };
 
-  const fetchGet: FetchGetHelper<T> = async (queryClient, id) => {
-    return await queryClient.fetchQuery(detailOptions(id));
+  const fetchGet: FetchGetHelper<T> = async (queryClient, id, scope?) => {
+    return await queryClient.fetchQuery(detailOptions(id, scope));
   };
 
   const useGet: GetHook<T> = (id, tqOptions?) => {
@@ -622,7 +800,7 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
       config.actions?.get as true | Record<string, unknown> | undefined,
       LIBRARY_QUERY_FIELDS,
     );
-    const { queryKey, queryFn, enabled: defaultEnabled } = detailOptions(id);
+    const { queryKey, queryFn, enabled: defaultEnabled } = detailOptions(id, useResourceScope());
     const result = useQuery<T, Error>({
       enabled: defaultEnabled,
       ...(config.queryOptions ?? {}) as Record<string, unknown>,
@@ -635,20 +813,20 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
     return result;
   };
 
-  const singleOptions: SingleOptionsHelper<T> = () => ({
-    queryKey: [config.name, 'single'],
+  const singleOptions: SingleOptionsHelper<T> = (scope?) => ({
+    queryKey: keys.single(scope),
     queryFn: async ({ signal }) => {
       const response = await caller({ method: 'get', url: config.route, signal });
       return response.data as T;
     },
   });
 
-  const prefetchSingle: PrefetchSingleHelper<T> = async (queryClient) => {
-    await queryClient.prefetchQuery(singleOptions());
+  const prefetchSingle: PrefetchSingleHelper<T> = async (queryClient, scope?) => {
+    await queryClient.prefetchQuery(singleOptions(scope));
   };
 
-  const fetchSingle: FetchSingleHelper<T> = async (queryClient) => {
-    return await queryClient.fetchQuery(singleOptions());
+  const fetchSingle: FetchSingleHelper<T> = async (queryClient, scope?) => {
+    return await queryClient.fetchQuery(singleOptions(scope));
   };
 
   const useSingle: SingleHook<T> = (tqOptions?) => {
@@ -659,7 +837,7 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
       config.actions?.getSingle as true | Record<string, unknown> | undefined,
       LIBRARY_QUERY_FIELDS,
     );
-    const { queryKey, queryFn } = singleOptions();
+    const { queryKey, queryFn } = singleOptions(useResourceScope());
     const result = useQuery<T, Error>({
       ...(config.queryOptions ?? {}) as Record<string, unknown>,
       ...actionTQ,
@@ -673,20 +851,92 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
 
   // -- Standard mutations ------------------------------------------
 
-  const useCreate: CreateHook<T> = () => {
-    const queryClient = useQueryClient();
+  // Each mutation's options are built in one place, for its hook and (custom
+  // actions) for `run`. The library's cache sync runs in onSuccess, before
+  // the user's.
+  //
+  // A mutation keeps the scope it started in, through retries and a paused
+  // start: TanStack hands a pending mutation its observer's newer options
+  // (a re-render under another scope), unless the mutationKey changed, in
+  // which case the observer lets go of it and it keeps its own. So under a
+  // ResourceScopeProvider (or with a scope) the key carries the scope:
+  // `[...(the configured mutationKey ?? [name, action]), { scope }]`.
+  // Without either, the mutationKey is the configured one, as in 0.1.x.
+
+  type MutationSetup = {
+    actionName: string;
+    actionConfig: true | Record<string, unknown> | undefined;
+    libraryFields: Set<string>;
+    binding: ScopeBinding;
+    request: (variables: any) => Promise<unknown>;
+    sync: (answer: any, variables: any) => void;
+  };
+
+  const mutationOptions = (setup: MutationSetup): MutationOptions<any, Error, any, any> => {
+    const callbacks: ErasedMutationCallbacks = narrowActionConfig(setup.actionConfig as true | ErasedMutationCallbacks | undefined);
+    const tqOptions: Record<string, unknown> = {
+      ...(config.mutationOptions ?? {}) as Record<string, unknown>,
+      ...extractTQOptions(setup.actionConfig, setup.libraryFields),
+    };
+    const { scope, provided } = setup.binding;
+    if (provided || scope !== undefined) {
+      const base = (tqOptions.mutationKey as QueryKey | undefined) ?? [config.name, setup.actionName];
+      tqOptions.mutationKey = scope === undefined ? base : [...base, { scope }];
+    }
+    return {
+      ...tqOptions,
+      mutationFn: (variables) => setup.request(variables),
+      onMutate: callbacks.onMutate as any,
+      onSuccess: async (data, variables, onMutateResult, mutationContext) => {
+        // Library's cache updates run first, then the user's onSuccess
+        setup.sync(data, variables);
+        await callbacks.onSuccess?.(data, variables, onMutateResult, mutationContext);
+      },
+      onError: async (error, variables, onMutateResult, mutationContext) => {
+        await fireMutationErrorHandlers(
+          config.onError, callbacks.onError, setup.actionName, error, variables, onMutateResult, mutationContext,
+        );
+      },
+      onSettled: callbacks.onSettled as any,
+    };
+  };
+
+  // Response-driven update (non-paginated lists, the detail cache) plus
+  // cross-resource invalidations, or the configured invalidation instead.
+  const syncStandard = (
+    queryClient: QueryClient,
+    scope: ResourceScope | undefined,
+    invalidates: InvalidatesConfig | undefined,
+    updateLists: (list: T[]) => T[],
+    updateDetail: () => void,
+  ) => {
+    if (shouldSkipResponseDriven(invalidates)) {
+      runInvalidation(queryClient, config.name, invalidates, scope);
+      return;
+    }
+    if (!isPaginated) {
+      updateAllLists<T>(queryClient, config.name, updateLists, scope);
+    } else {
+      runInvalidation(queryClient, config.name, 'all', scope);
+    }
+    updateDetail();
+    const extras = crossResourceOnly(invalidates);
+    if (extras.length > 0) {
+      runInvalidation(queryClient, config.name, extras, scope);
+    }
+  };
+
+  const createOptions = (queryClient: QueryClient, binding: ScopeBinding) => {
+    const { scope } = binding;
     const actionConfig = config.actions?.create as true | CreateConfig<T> | undefined;
-    const callbacks: ErasedMutationCallbacks = narrowActionConfig(actionConfig);
     const prepare: ErasedMutationPrepare = narrowActionConfig(actionConfig);
     const invalidates = getInvalidates(actionConfig);
-    const actionTQ = extractTQOptions(
-      actionConfig as true | Record<string, unknown> | undefined,
-      LIBRARY_MUTATION_FIELDS,
-    );
-    return useMutation<T, Error, Partial<T>>({
-      ...(config.mutationOptions ?? {}) as Record<string, unknown>,
-      ...actionTQ,
-      mutationFn: async (variables) => {
+    return mutationOptions({
+      actionName: 'create',
+      actionConfig: actionConfig as true | Record<string, unknown> | undefined,
+      libraryFields: LIBRARY_MUTATION_FIELDS,
+      binding,
+      request: async (variables) => {
         const response = await caller({
           method: 'post',
           url: config.route,
@@ -695,221 +945,223 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
         });
         return response.data as T;
       },
-      onMutate: callbacks.onMutate as any,
-      onSuccess: async (created, variables, onMutateResult, mutationContext) => {
-        // Library's cache updates run first
-        if (shouldSkipResponseDriven(invalidates)) {
-          runInvalidation(queryClient, config.name, invalidates);
-        } else {
-          // Response-driven update: append to all list caches (non-paginated only),
-          // set detail cache, plus any cross-resource invalidations.
-          if (!isPaginated) {
-            updateAllLists<T>(queryClient, config.name, (list) => [...list, created]);
-          } else {
-            runInvalidation(queryClient, config.name, 'all');
-          }
+      sync: (created: T) => syncStandard(
+        queryClient, scope, invalidates,
+        (list) => [...list, created],
+        () => {
           const createdId = extractId(created);
-          if (createdId !== undefined) {
-            setDetailCache(queryClient, config.name, createdId, created);
-          }
-          const extras = crossResourceOnly(invalidates);
-          if (extras.length > 0) {
-            runInvalidation(queryClient, config.name, extras);
-          }
-        }
-        // Then user's onSuccess
-        await callbacks.onSuccess?.(created, variables, onMutateResult, mutationContext);
-      },
-      onError: async (error, variables, onMutateResult, mutationContext) => {
-        await fireMutationErrorHandlers(
-          config.onError, callbacks.onError, 'create', error, variables, onMutateResult, mutationContext,
-        );
-      },
-      onSettled: callbacks.onSettled as any,
+          if (createdId !== undefined) setDetailCache(queryClient, config.name, createdId, created, scope);
+        },
+      ),
     });
   };
 
-  const useUpdate: UpdateHook<T> = () => {
-    const queryClient = useQueryClient();
+  const updateOptions = (queryClient: QueryClient, binding: ScopeBinding) => {
+    const { scope } = binding;
     const actionConfig = config.actions?.update as true | UpdateConfig<T> | undefined;
-    const callbacks: ErasedMutationCallbacks = narrowActionConfig(actionConfig);
     const prepare: ErasedMutationPrepare = narrowActionConfig(actionConfig);
     const invalidates = getInvalidates(actionConfig);
-    const actionTQ = extractTQOptions(
-      actionConfig as true | Record<string, unknown> | undefined,
-      LIBRARY_MUTATION_FIELDS,
-    );
-    return useMutation<T, Error, Partial<T>>({
-      ...(config.mutationOptions ?? {}) as Record<string, unknown>,
-      ...actionTQ,
-      mutationFn: async (variables) => {
-        const id = extractId(variables);
+    return mutationOptions({
+      actionName: 'update',
+      actionConfig: actionConfig as true | Record<string, unknown> | undefined,
+      libraryFields: LIBRARY_MUTATION_FIELDS,
+      binding,
+      request: async (variables) => {
         const response = await caller({
           method: 'patch',
-          url: detailUrl(id),
+          url: detailUrl(extractId(variables)),
           data: prepare.prepare ? prepare.prepare(variables) : variables,
           params: prepare.prepareParams?.(variables),
         });
         return response.data as T;
       },
-      onMutate: callbacks.onMutate as any,
-      onSuccess: async (updated, variables, onMutateResult, mutationContext) => {
-        if (shouldSkipResponseDriven(invalidates)) {
-          runInvalidation(queryClient, config.name, invalidates);
-        } else {
-          const updatedId = extractId(updated);
-          if (!isPaginated) {
-            updateAllLists<T>(queryClient, config.name, (list) =>
-              list.map((item) => (extractId(item) === updatedId ? updated : item))
-            );
-          } else {
-            runInvalidation(queryClient, config.name, 'all');
-          }
-          if (updatedId !== undefined) {
-            setDetailCache(queryClient, config.name, updatedId, updated);
-          }
-          const extras = crossResourceOnly(invalidates);
-          if (extras.length > 0) {
-            runInvalidation(queryClient, config.name, extras);
-          }
-        }
-        await callbacks.onSuccess?.(updated, variables, onMutateResult, mutationContext);
-      },
-      onError: async (error, variables, onMutateResult, mutationContext) => {
-        await fireMutationErrorHandlers(
-          config.onError, callbacks.onError, 'update', error, variables, onMutateResult, mutationContext,
+      sync: (updated: T) => {
+        const updatedId = extractId(updated);
+        syncStandard(
+          queryClient, scope, invalidates,
+          (list) => list.map((item) => (extractId(item) === updatedId ? updated : item)),
+          () => {
+            if (updatedId !== undefined) setDetailCache(queryClient, config.name, updatedId, updated, scope);
+          },
         );
       },
-      onSettled: callbacks.onSettled as any,
     });
   };
 
-  const useDelete: DeleteHook<T> = () => {
-    const queryClient = useQueryClient();
+  const deleteOptions = (queryClient: QueryClient, binding: ScopeBinding) => {
+    const { scope } = binding;
     const actionConfig = config.actions?.delete as true | DeleteConfig<T> | undefined;
-    const callbacks: ErasedMutationCallbacks = narrowActionConfig(actionConfig);
     const prepare: ErasedMutationPrepare = narrowActionConfig(actionConfig);
     const invalidates = getInvalidates(actionConfig);
-    const actionTQ = extractTQOptions(
-      actionConfig as true | Record<string, unknown> | undefined,
-      LIBRARY_MUTATION_FIELDS,
-    );
-    return useMutation<void, Error, Partial<T>>({
-      ...(config.mutationOptions ?? {}) as Record<string, unknown>,
-      ...actionTQ,
-      mutationFn: async (variables) => {
-        const id = extractId(variables);
+    return mutationOptions({
+      actionName: 'delete',
+      actionConfig: actionConfig as true | Record<string, unknown> | undefined,
+      libraryFields: LIBRARY_MUTATION_FIELDS,
+      binding,
+      request: async (variables) => {
         await caller({
           method: 'delete',
-          url: detailUrl(id),
+          url: detailUrl(extractId(variables)),
           data: prepare.prepare ? prepare.prepare(variables) : undefined,
           params: prepare.prepareParams?.(variables),
         });
       },
-      onMutate: callbacks.onMutate as any,
-      onSuccess: async (_data, variables, onMutateResult, mutationContext) => {
-        if (shouldSkipResponseDriven(invalidates)) {
-          runInvalidation(queryClient, config.name, invalidates);
-        } else {
-          const deletedId = extractId(variables);
-          if (!isPaginated) {
-            updateAllLists<T>(queryClient, config.name, (list) =>
-              list.filter((item) => extractId(item) !== deletedId)
-            );
-          } else {
-            runInvalidation(queryClient, config.name, 'all');
-          }
-          if (deletedId !== undefined) {
-            removeDetailCache(queryClient, config.name, deletedId);
-          }
-          const extras = crossResourceOnly(invalidates);
-          if (extras.length > 0) {
-            runInvalidation(queryClient, config.name, extras);
-          }
-        }
-        await callbacks.onSuccess?.(_data, variables, onMutateResult, mutationContext);
-      },
-      onError: async (error, variables, onMutateResult, mutationContext) => {
-        await fireMutationErrorHandlers(
-          config.onError, callbacks.onError, 'delete', error, variables, onMutateResult, mutationContext,
+      sync: (_answer: void, variables: Partial<T>) => {
+        const deletedId = extractId(variables);
+        syncStandard(
+          queryClient, scope, invalidates,
+          (list) => list.filter((item) => extractId(item) !== deletedId),
+          () => {
+            if (deletedId !== undefined) removeDetailCache(queryClient, config.name, deletedId, scope);
+          },
         );
       },
-      onSettled: callbacks.onSettled as any,
     });
   };
 
-  // -- Custom action hooks -----------------------------------------
+  const useCreate: CreateHook<T> = () => {
+    const queryClient = useQueryClient();
+    return useMutation<T, Error, Partial<T>>(createOptions(queryClient, useScopeBinding()));
+  };
+
+  const useUpdate: UpdateHook<T> = () => {
+    const queryClient = useQueryClient();
+    return useMutation<T, Error, Partial<T>>(updateOptions(queryClient, useScopeBinding()));
+  };
+
+  const useDelete: DeleteHook<T> = () => {
+    const queryClient = useQueryClient();
+    return useMutation<void, Error, Partial<T>>(deleteOptions(queryClient, useScopeBinding()));
+  };
+
+  // -- Custom actions: hooks, run, request ----------------------------
+
+  // The hooks this resource generates. A custom action may still replace one
+  // of them, as in 0.1.x; a named read (new in 0.2) never takes a name
+  // that is in use.
+  const actions = config.actions ?? {};
+  const generatedHooks = new Set<string>([
+    'useInvalidate',
+    ...(actions.getList ? ['useInvalidateList', 'useList'] : []),
+    ...(isPaginated ? ['usePaginatedList'] : []),
+    ...(actions.get ? ['useInvalidateDetail', 'useGet'] : []),
+    ...(actions.getSingle ? ['useSingle'] : []),
+    ...(actions.create ? ['useCreate'] : []),
+    ...(actions.update ? ['useUpdate'] : []),
+    ...(actions.delete ? ['useDelete'] : []),
+  ]);
+  const claimHookName = (name: string, replaceable: boolean) => {
+    const hookName = hookNameOf(name);
+    if (!replaceable && generatedHooks.has(hookName)) {
+      throw new Error(`${config.name}: the query "${name}" would make a second ${hookName}; give it another name`);
+    }
+    generatedHooks.add(hookName);
+    return hookName;
+  };
 
   const customActionHooks: Record<string, () => any> = {};
-  if (config.customActions) {
-    for (const [name, actionConfig] of Object.entries(config.customActions)) {
-      const hookName = `use${name[0]!.toUpperCase()}${name.slice(1)}`;
-      const callbacks: ErasedMutationCallbacks = actionConfig;
-      const prepare: ErasedMutationPrepare = actionConfig;
-      const actionTQ = extractTQOptions(
-        actionConfig as unknown as Record<string, unknown>,
-        LIBRARY_CUSTOM_ACTION_FIELDS,
-      );
-      customActionHooks[hookName] = () => {
-        const queryClient = useQueryClient();
-        return useMutation({
-          ...(config.mutationOptions ?? {}) as Record<string, unknown>,
-          ...actionTQ,
-          mutationFn: async (variables: unknown) => {
-            const url = typeof actionConfig.path === 'function'
-              ? actionConfig.path(variables)
-              : actionConfig.path;
-            const response = await caller({
-              method: actionConfig.method,
-              url,
-              data: prepare.prepare ? prepare.prepare(variables) : variables,
-              params: prepare.prepareParams?.(variables),
-            });
-            return response.data;
-          },
-          onMutate: callbacks.onMutate as any,
-          onSuccess: async (data, variables, onMutateResult, mutationContext) => {
-            runInvalidation(queryClient, config.name, actionConfig.invalidates);
-            await callbacks.onSuccess?.(data, variables, onMutateResult, mutationContext);
-          },
-          onError: async (error, variables, onMutateResult, mutationContext) => {
-            await fireMutationErrorHandlers(
-              config.onError, callbacks.onError, name, error, variables, onMutateResult, mutationContext,
-            );
-          },
-          onSettled: callbacks.onSettled as any,
-        });
-      };
-    }
+  const runners: Record<string, (queryClient: QueryClient, variables: unknown, options?: ExecutionOptions) => Promise<unknown>> = {};
+  const requests: Record<string, (variables: unknown, options?: RequestOptions) => Promise<unknown>> = {};
+
+  for (const [name, actionConfig] of Object.entries(config.customActions ?? {})) {
+    const hookName = claimHookName(name, true);
+    const options = (queryClient: QueryClient, binding: ScopeBinding) => mutationOptions({
+      actionName: name,
+      actionConfig: actionConfig as unknown as Record<string, unknown>,
+      libraryFields: LIBRARY_CUSTOM_ACTION_FIELDS,
+      binding,
+      request: (variables) => requestAction(name, actionConfig, variables),
+      sync: () => runInvalidation(queryClient, config.name, actionConfig.invalidates, binding.scope),
+    });
+    customActionHooks[hookName] = () => {
+      const queryClient = useQueryClient();
+      return useMutation(options(queryClient, useScopeBinding()));
+    };
+    // The hook's options, through TanStack's MutationObserver as useMutation
+    // does: the same callbacks, invalidation and resource onError, once.
+    runners[name] = async (queryClient, variables, executionOptions) => {
+      const scope = executionOptions?.scope;
+      const observer = new MutationObserver(queryClient, options(queryClient, { scope, provided: false }));
+      try {
+        return await observer.mutate(variables);
+      } finally {
+        observer.reset();  // lets the settled mutation be garbage collected
+      }
+    };
+    requests[name] = (variables, requestOptions) => requestAction(name, actionConfig, variables, requestOptions?.signal);
+  }
+
+  // -- Named reads: hooks, fetch, request ------------------------------
+
+  const namedQueryHooks: Record<string, (params?: unknown, tqOptions?: Record<string, unknown>) => any> = {};
+  const fetchers: Record<string, (queryClient: QueryClient, params: unknown, options?: FetchOptions) => Promise<unknown>> = {};
+
+  for (const [name, definition] of Object.entries(namedQueries)) {
+    const hookName = claimHookName(name, false);
+    const actionTQ = extractTQOptions(definition as Record<string, unknown>, LIBRARY_NAMED_QUERY_FIELDS);
+    const options = (params: unknown, scope: ResourceScope | undefined, tqOptions?: Record<string, unknown>) => ({
+      ...(config.queryOptions ?? {}) as Record<string, unknown>,
+      ...actionTQ,
+      ...(tqOptions ?? {}),
+      queryKey: namedQueryKey(name, params, scope),
+      queryFn: ({ signal }: { signal: AbortSignal }) => requestQuery(name, definition, params, signal),
+    });
+    namedQueryHooks[hookName] = (params, tqOptions) => {
+      const result = useQuery<unknown, Error>(options(params, useResourceScope(), tqOptions));
+      useQueryOnErrorEffect(result.error, definition.onError);
+      return result;
+    };
+    // The hook's cache entry. An abort of `signal` cancels that entry's
+    // fetch (Query's cancel), which rejects this call.
+    fetchers[name] = (queryClient, params, fetchOptions) => {
+      const queryOptions = options(params, fetchOptions?.scope);
+      const promise = queryClient.fetchQuery(queryOptions);
+      const signal = fetchOptions?.signal;
+      if (!signal) return promise;
+      const cancel = () => void queryClient.cancelQueries({ queryKey: queryOptions.queryKey, exact: true });
+      if (signal.aborted) {
+        cancel();
+        return promise;
+      }
+      signal.addEventListener('abort', cancel, { once: true });
+      return promise.finally(() => signal.removeEventListener('abort', cancel));
+    };
+    requests[name] = (params, requestOptions) => requestQuery(name, definition, params, requestOptions?.signal);
   }
 
   // -- Invalidation hooks (always available on every resource) -----
 
   const useInvalidate = () => {
     const queryClient = useQueryClient();
-    return useCallback(() => invalidate(queryClient, config.name), [queryClient]);
+    const scope = useResourceScope();
+    return useCallback(() => invalidate(queryClient, config.name, scope), [queryClient, scope]);
   };
 
   const useInvalidateList = () => {
     const queryClient = useQueryClient();
-    return useCallback(() => invalidateList(queryClient, config.name), [queryClient]);
+    const scope = useResourceScope();
+    return useCallback(() => invalidateList(queryClient, config.name, scope), [queryClient, scope]);
   };
 
   const useInvalidateDetail = () => {
     const queryClient = useQueryClient();
+    const scope = useResourceScope();
     return useCallback(
-      (id?: string | number) => invalidateDetail(queryClient, config.name, id),
-      [queryClient],
+      (id?: string | number) => invalidateDetail(queryClient, config.name, id, scope),
+      [queryClient, scope],
     );
   };
 
   // -- Build the resource ------------------------------------------
 
-  const actions = config.actions ?? {};
   const ssrEnabled = config.ssr === true;
 
   const resource = {
     name: config.name,
+    keys,
+    run: runners,
+    fetch: fetchers,
+    request: requests,
     useInvalidate,
     ...(actions.getList ? { useInvalidateList } : {}),
     ...(actions.get ? { useInvalidateDetail } : {}),
@@ -930,6 +1182,7 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
     ...(actions.update    ? { useUpdate } : {}),
     ...(actions.delete    ? { useDelete } : {}),
     ...customActionHooks,
+    ...namedQueryHooks,
   };
 
   return resource as Resource<T, C>;

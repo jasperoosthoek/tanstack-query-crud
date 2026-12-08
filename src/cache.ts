@@ -1,11 +1,15 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { scopedFilters, scopedKey } from './scope';
+import type { ResourceScope } from './types';
 
 /**
  * Cache manipulation primitives. All take a `queryClient` explicitly
- * since the library doesn't own one.
+ * since the library doesn't own one, and an optional `scope` last: with
+ * one they act on that scope's keys only, without one on unscoped keys.
  *
- * For an ergonomic React form that binds queryClient from context,
- * use `useResourceUtils(resource)`.
+ * For an ergonomic React form that binds queryClient (and the scope of
+ * the nearest `ResourceScopeProvider`) from context, use
+ * `useResourceUtils(resource)`.
  */
 
 // -- Detail cache -------------------------------------------------
@@ -14,8 +18,9 @@ export function getDetailCache<T>(
   queryClient: QueryClient,
   resourceName: string,
   id: string | number,
+  scope?: ResourceScope,
 ): T | undefined {
-  return queryClient.getQueryData<T>([resourceName, 'detail', id]);
+  return queryClient.getQueryData<T>(scopedKey([resourceName, 'detail', id], scope));
 }
 
 export function setDetailCache<T>(
@@ -23,34 +28,38 @@ export function setDetailCache<T>(
   resourceName: string,
   id: string | number,
   item: T,
+  scope?: ResourceScope,
 ): void {
-  queryClient.setQueryData<T>([resourceName, 'detail', id], item);
+  queryClient.setQueryData<T>(scopedKey([resourceName, 'detail', id], scope), item);
 }
 
 export function removeDetailCache(
   queryClient: QueryClient,
   resourceName: string,
   id: string | number,
+  scope?: ResourceScope,
 ): void {
-  queryClient.removeQueries({ queryKey: [resourceName, 'detail', id] });
+  queryClient.removeQueries(scopedFilters([resourceName, 'detail', id], scope));
 }
 
 // -- List cache ---------------------------------------------------
 // These helpers target the common case of non-paginated resources
 // (cache holds T[] directly). For paginated resources the cache
 // holds the raw response shape - use `queryClient.getQueryData` /
-// `setQueryData` directly with the key ['name', 'list', params], or
-// invalidate via `invalidateList`.
+// `setQueryData` directly with the key from `resource.keys.list(params)`,
+// or invalidate via `invalidateList`.
+
+function listKey(resourceName: string, params: Record<string, any> | undefined, scope?: ResourceScope): QueryKey {
+  return scopedKey([resourceName, 'list', params ?? {}], scope);
+}
 
 export function getListCache<T>(
   queryClient: QueryClient,
   resourceName: string,
   params?: Record<string, any>,
+  scope?: ResourceScope,
 ): T[] | undefined {
-  const key: QueryKey = params !== undefined
-    ? [resourceName, 'list', params]
-    : [resourceName, 'list', {}];
-  return queryClient.getQueryData<T[]>(key);
+  return queryClient.getQueryData<T[]>(listKey(resourceName, params, scope));
 }
 
 export function setListCache<T>(
@@ -58,16 +67,14 @@ export function setListCache<T>(
   resourceName: string,
   data: T[],
   params?: Record<string, any>,
+  scope?: ResourceScope,
 ): void {
-  const key: QueryKey = params !== undefined
-    ? [resourceName, 'list', params]
-    : [resourceName, 'list', {}];
-  queryClient.setQueryData<T[]>(key, data);
+  queryClient.setQueryData<T[]>(listKey(resourceName, params, scope), data);
 }
 
 /**
  * Apply a functional update to every list cache variant for this resource
- * (regardless of params/filters).
+ * (regardless of params/filters), within one scope.
  *
  * Only operates on cache entries where the value is an array (non-paginated
  * resources). Paginated caches hold complex shapes and are skipped; users
@@ -77,8 +84,9 @@ export function updateAllLists<T>(
   queryClient: QueryClient,
   resourceName: string,
   updater: (list: T[]) => T[],
+  scope?: ResourceScope,
 ): void {
-  const entries = queryClient.getQueriesData({ queryKey: [resourceName, 'list'] });
+  const entries = queryClient.getQueriesData(scopedFilters([resourceName, 'list'], scope));
   for (const [key, value] of entries) {
     if (Array.isArray(value)) {
       queryClient.setQueryData(key, updater(value as T[]));
@@ -88,14 +96,16 @@ export function updateAllLists<T>(
 }
 
 /**
- * Apply a functional update to every detail cache entry for this resource.
+ * Apply a functional update to every detail cache entry for this resource,
+ * within one scope.
  */
 export function updateAllDetails<T>(
   queryClient: QueryClient,
   resourceName: string,
   updater: (item: T) => T,
+  scope?: ResourceScope,
 ): void {
-  const entries = queryClient.getQueriesData<T>({ queryKey: [resourceName, 'detail'] });
+  const entries = queryClient.getQueriesData<T>(scopedFilters([resourceName, 'detail'], scope));
   for (const [key, value] of entries) {
     if (value !== undefined) {
       queryClient.setQueryData<T>(key, updater(value));
@@ -108,24 +118,27 @@ export function updateAllDetails<T>(
 export function invalidate(
   queryClient: QueryClient,
   resourceName: string,
+  scope?: ResourceScope,
 ): void {
-  queryClient.invalidateQueries({ queryKey: [resourceName] });
+  queryClient.invalidateQueries(scopedFilters([resourceName], scope));
 }
 
 export function invalidateList(
   queryClient: QueryClient,
   resourceName: string,
+  scope?: ResourceScope,
 ): void {
-  queryClient.invalidateQueries({ queryKey: [resourceName, 'list'] });
+  queryClient.invalidateQueries(scopedFilters([resourceName, 'list'], scope));
 }
 
 export function invalidateDetail(
   queryClient: QueryClient,
   resourceName: string,
   id?: string | number,
+  scope?: ResourceScope,
 ): void {
   const key: QueryKey = id != null
     ? [resourceName, 'detail', id]
     : [resourceName, 'detail'];
-  queryClient.invalidateQueries({ queryKey: key });
+  queryClient.invalidateQueries(scopedFilters(key, scope));
 }

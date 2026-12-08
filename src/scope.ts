@@ -19,6 +19,10 @@ export function scopedKey(key: QueryKey, scope: ResourceScope | undefined): Quer
  * alone would also match `{ scope: { tenant: 7, user: 'bob' } }`: the
  * predicate requires the same scope. (Unscoped keys start with the resource
  * name, a string, so they never match a scope's object or the reverse.)
+ *
+ * Exported for a consumer's own cache work, e.g. before an identity change:
+ * `queryClient.cancelQueries(scopedFilters([], oldScope))`. Without a scope
+ * the filters are the plain key, so `scopedFilters([])` matches every query.
  */
 export function scopedFilters(key: QueryKey, scope: ResourceScope | undefined) {
   if (scope === undefined) return { queryKey: key };

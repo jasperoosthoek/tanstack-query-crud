@@ -9,6 +9,7 @@ import {
   getListCache,
   invalidateList,
   query,
+  scopedFilters,
   setListCache,
   useResourceUtils,
 } from '../src';
@@ -155,6 +156,22 @@ describe('two scopes in one client', () => {
     await tasks.run.archive(queryClient, { id: 1 }, { scope: tenant });
     expect(queryClient.getQueryState(tasks.keys.list(undefined, tenant))?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(tasks.keys.list(undefined, bob))?.isInvalidated).toBe(false);
+  });
+
+  it('scopedFilters selects exactly one scope across resources, for a consumer\'s own cancel or remove', () => {
+    const tasks = makeTasks(perUser());
+    const queryClient = makeClient();
+    const tenant = { tenant: 7 };
+    const bob = { tenant: 7, user: 'bob' };
+    queryClient.setQueryData(tasks.keys.list(undefined, tenant), []);
+    queryClient.setQueryData(tasks.keys.single(tenant), {});
+    queryClient.setQueryData(tasks.keys.list(undefined, bob), []);
+    queryClient.setQueryData(tasks.keys.list(), []);
+    queryClient.removeQueries(scopedFilters([], tenant));
+    expect(queryClient.getQueryData(tasks.keys.list(undefined, tenant))).toBeUndefined();
+    expect(queryClient.getQueryData(tasks.keys.single(tenant))).toBeUndefined();
+    expect(queryClient.getQueryData(tasks.keys.list(undefined, bob))).toEqual([]);
+    expect(queryClient.getQueryData(tasks.keys.list())).toEqual([]);
   });
 
   it('the cache helpers with a scope stay in it, without one stay unscoped', () => {

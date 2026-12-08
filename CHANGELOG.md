@@ -25,5 +25,6 @@
   the status and headers
 - A mutation keeps the scope it started in, through retries and a paused start: under a provider (or with a
   scope) its `mutationKey` ends with `{ scope }` (default base: `[name, action]`); without one it is unchanged
-- Scoped cache operations match the exact scope: `{ tenant: 7 }` never reaches `{ tenant: 7, user: 'bob' }`
+- Scoped cache operations match the exact scope: `{ tenant: 7 }` never reaches `{ tenant: 7, user: 'bob' }`;
+  `scopedFilters(key, scope)` gives a consumer the same filters for its own cancel or remove
 - A named read can't take a hook name the resource generates; a custom action still may, as before

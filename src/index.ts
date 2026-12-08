@@ -19,7 +19,7 @@ export type {
 export { action, query } from './definitions';
 
 // Scopes: one cache partition per user or tenant
-export { ResourceScopeProvider, scopedKey, useResourceScope } from './scope';
+export { ResourceScopeProvider, scopedFilters, scopedKey, useResourceScope } from './scope';
 export type { ResourceScopeProviderProps } from './scope';
 
 export { createAxiosCaller } from './adapters/axios';

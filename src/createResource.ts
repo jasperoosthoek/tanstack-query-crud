@@ -21,6 +21,7 @@ import {
   updateAllLists,
 } from './cache';
 import { runInvalidation } from './invalidation';
+import { createLive, type Live } from './live';
 import { scopedKey, useResourceScope, useScopeBinding, type ScopeBinding } from './scope';
 import type {
   Caller,
@@ -323,7 +324,13 @@ export type Resource<T, C extends ResourceConfig<T>> = {
 & (C['actions'] extends { update:    true | object } ? { useUpdate: UpdateHook<T> } : {})
 & (C['actions'] extends { delete:    true | object } ? { useDelete: DeleteHook<T> } : {})
 & CustomActionHooks<T, C>
-& NamedQueryHooks<C>;
+& NamedQueryHooks<C>
+& LiveOf<C>;
+
+// The message type is `select`'s parameter, the context `accept`'s second.
+type LiveOf<C> = C extends { live: { select: (message: infer M) => any } }
+  ? { live: Live<M, C extends { live: { accept: (change: any, context: infer X, ...rest: any[]) => any } } ? X : unknown> }
+  : {};
 
 // -- Helpers -------------------------------------------------------
 
@@ -1183,6 +1190,9 @@ export const createResource = <T>() => <const C extends ResourceConfig<T>>(confi
     ...(actions.delete    ? { useDelete } : {}),
     ...customActionHooks,
     ...namedQueryHooks,
+    ...(config.live
+      ? { live: createLive<T>({ name: config.name, isPaginated, idOf: extractId, config: config.live }) }
+      : {}),
   };
 
   return resource as Resource<T, C>;

@@ -22,6 +22,9 @@ export { action, query } from './definitions';
 export { ResourceScopeProvider, scopedFilters, scopedKey, useResourceScope } from './scope';
 export type { ResourceScopeProviderProps } from './scope';
 
+// Live updates: changes the consumer receives, written to one client and scope
+export type { Live, LiveBinding, LiveBindOptions, LiveChange, LiveConfig, LiveDestination } from './live';
+
 export { createAxiosCaller } from './adapters/axios';
 
 export { runInvalidation } from './invalidation';

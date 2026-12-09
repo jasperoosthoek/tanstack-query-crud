@@ -4,6 +4,7 @@ import type {
   UseMutationOptions,
   UseQueryOptions,
 } from '@tanstack/react-query';
+import type { LiveConfig } from './live';
 
 export type { MutationFunctionContext };
 
@@ -372,4 +373,11 @@ export type ResourceConfig<T> = {
    * - later wins. Per-call is TQ-native via mutate().
    */
   mutationOptions?: MutationTQOptions<T, Partial<T>>;
+  /**
+   * Changes the consumer receives (a socket, an event stream), written into
+   * the lists and detail entries of one client and scope:
+   * `resource.live.bind({ queryClient, scope, context })`, then `deliver`
+   * each message and `dispose()`. See `LiveConfig`.
+   */
+  live?: LiveConfig<T>;
 } & ResourceCallerConfig;

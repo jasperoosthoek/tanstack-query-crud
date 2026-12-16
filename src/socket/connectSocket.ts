@@ -39,8 +39,11 @@ const OPEN = 1;
 class SettledBackoff implements Backoff {
   private index = 0;
   private count = 0;
+  private readonly waits: readonly number[];
 
-  constructor(private readonly waits: readonly number[]) {}
+  constructor(waits: readonly number[]) {
+    this.waits = waits;
+  }
 
   get retries() {
     return this.count;

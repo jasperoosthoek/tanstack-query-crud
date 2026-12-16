@@ -363,6 +363,21 @@ describe('follow: a fetch running at the refresh', () => {
     unsubscribe();
   });
 
+  it('an awaited read of a restarted query resolves with the restarted fetch', async () => {
+    const tasks = makeTasks();
+    const client = makeClient();
+    client.setQueryData(key, 'cached');
+    const { queryFn, calls } = controlled<string>();
+    const unsubscribe = new QueryObserver(client, { queryKey: key, queryFn, staleTime: Infinity }).subscribe(() => {});
+    const awaited = client.fetchQuery({ queryKey: key, queryFn, staleTime: 0 });
+    follow<Message>({ queryClient: client, resources: [tasks], read }).connected();
+    expect(calls).toHaveLength(2);
+    calls[0].resolve('old');
+    calls[1].resolve('new');
+    await expect(awaited).resolves.toBe('new');
+    unsubscribe();
+  });
+
   it('a disabled query is marked stale and not fetched until enabled', async () => {
     const tasks = makeTasks();
     const client = makeClient();

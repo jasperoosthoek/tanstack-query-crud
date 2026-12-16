@@ -52,15 +52,17 @@ export type LiveBindOptions<TContext> = {
   queryClient: QueryClient;
   /** The only scope this binding writes to; omitted: unscoped keys. */
   scope?: ResourceScope;
-} & (undefined extends TContext
-  ? {
-      /** Read at each delivery and handed to `accept`. */
-      context?: () => TContext;
-    }
-  : {
-      /** Read at each delivery and handed to `accept`: required, since `accept` takes no `undefined`. */
-      context: () => TContext;
-    });
+} & (
+  undefined extends TContext
+    ? {
+        /** Read at each delivery and handed to `accept`. */
+        context?: () => TContext;
+      }
+    : {
+        /** Read at each delivery and handed to `accept`: required, since `accept` takes no `undefined`. */
+        context: () => TContext;
+      }
+);
 
 export type LiveBinding<TMessage> = {
   /**

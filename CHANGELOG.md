@@ -23,3 +23,8 @@
 - Keep in-flight mutations tied to the scope they started in, including retries and paused mutations
 - Expose cache keys through `resource.keys` for use with TanStack Query
 - Fix `npm run build` on Windows
+
+##### Version 0.3.0 (unreleased)
+- Follow a server's stream with `follow`: refresh what its notices name, on every connection and on a resync, for any transport (WebSocket, server-sent events)
+- A refresh re-fetches a query whose fetch was already running when the change was announced, instead of keeping its possibly older answer
+- New `@jasperoosthoek/tanstack-query-crud/socket` subpath: `connectSocket`, a reconnecting WebSocket, and the `useFollowSocket` hook (needs the optional peer dependency `websocket-ts`)

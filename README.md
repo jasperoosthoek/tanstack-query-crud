@@ -118,11 +118,174 @@ Scoped operations match the exact scope: `{ tenant: 7 }` never reaches `{ tenant
 `scopedFilters(key, scope)` gives the same filters for a consumer's own `cancelQueries` or `removeQueries`. A
 mutation keeps the scope it started in, through retries.
 
-## Live updates
+## Following a stream
 
-A resource with `live` writes changes the consumer receives (from its own WebSocket or event stream) into one
-client's cache, in one scope. The library owns no connection, timer or registry: the consumer binds, delivers each
-message, and disposes.
+Keep the cache in line with a server that announces its changes, over a WebSocket or server-sent events. The
+follower refreshes what the server's messages name; the transport is yours, or the library's `/socket` subpath.
+
+### The rules
+
+1. **Refetch once the server follows the client, on every connection, the first included.** A change between the
+   page's first fetch and the first connection is otherwise lost. "Follows" means the server has registered the
+   client: it registers before the client sees the open (then the open is the moment), or it sends `ready`. Data a
+   replayed stream feeds (events from a cursor) is caught up by the replay, not refetched.
+2. **A message is a notice** (these keys changed: invalidate them), **a resync** (refresh everything the stream
+   feeds), **a record** (written by a `live` binding), **or the app's own**. That says what the library does with
+   it, not who owns it: the app still sees every message.
+3. **Refresh only what the stream feeds**, not every query on the page.
+4. **Reconnect with a growing wait, and start the waits over only when the server says the connection works.**
+5. **Close codes 4000–4999 sent after the open are refusals and aren't retried** (configurable). A refusal in the
+   WebSocket handshake reaches the browser as 1006, like a network failure, and is retried.
+6. **One connection per stream per tab.**
+
+### The follower
+
+```ts
+import { follow } from '@jasperoosthoek/tanstack-query-crud';
+
+const follower = follow({
+  queryClient,
+  scope,                              // optional: the scope every key is matched in
+  resources: [tasks, projects],       // refreshed on connected() and on a resync
+  read: (message: AppEvent) =>        // what a message means
+    message.kind === 'task.changed' ? { invalidate: [tasks.keys.detail(message.id), tasks.keys.list()] }
+    : message.kind === 'resync' ? 'resync'
+    : undefined,                      // not a notice: offered to the live bindings, if any
+});
+
+follower.connected();        // on the open, or on the server's `ready`
+follower.receive(message);   // true when it invalidated, resynced or delivered a record
+follower.dispose();          // later calls do nothing
+```
+
+- A notice-only app needs nothing else: no versions, no `live`.
+- **What a refresh covers.** A resource covers every key under `resource.keys.all()`: lists with all their
+  parameters, details, the single entry, and named reads with the default key. A named read with its own `key()`
+  is covered only when that key starts with the resource's name; otherwise add its prefix as a key:
+  `resources: [tasks, ['reports']]`. Keys from `read` and key entries are unscoped (`tasks.keys.list()`, no scope
+  argument): the follower adds its scope. A key that's already scoped matches nothing.
+- **A fetch already running at a refresh** may have read the server before the change. TanStack Query joins a
+  running first load instead of restarting it, so the follower invalidates such a query again once that fetch
+  settles. Running fetches are never cancelled: an awaited read still resolves.
+- `read`, `select` and `accept` may throw: the follower doesn't catch it, the transport does.
+
+What happens after a refresh is TanStack Query's own behaviour:
+
+- an **active** query (an observer with `enabled` not false) refetches, and is current once that fetch succeeds;
+- a **disabled** query (`enabled: false`) is marked stale and fetched when it's enabled: a placeholder id behind
+  `enabled: false` is never fetched;
+- an **inactive** query (no observers) is marked stale and fetched when it's next read;
+- a **static** query (`staleTime: 'static'`) is neither refetched nor marked stale. Data a stream announces
+  changes to shouldn't be static.
+
+There's no time bound: a failed or offline fetch leaves the older data, marked stale, until the next successful one.
+
+### Server-sent events
+
+`EventSource` reconnects by itself, so only the follower is needed. Build each message from the event name and a
+payload you validate per event kind, and catch in every handler:
+
+```ts
+type AppEvent = { kind: 'task.changed'; id: number } | { kind: 'resync' };
+
+const parse = (data: string): unknown => {
+  try { return data ? JSON.parse(data) : undefined; } catch { return undefined; }
+};
+const isId = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+
+// One parser per event kind: the message, or undefined when the payload doesn't fit.
+const parsers: Record<AppEvent['kind'], (data: string) => AppEvent | undefined> = {
+  'task.changed': (data) => {
+    const payload = parse(data);
+    const id = typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+      ? (payload as { id?: unknown }).id : undefined;
+    return isId(id) ? { kind: 'task.changed', id } : undefined;
+  },
+  resync: () => ({ kind: 'resync' }),
+};
+
+const guarded = (handler: (event: MessageEvent) => void) => (event: MessageEvent) => {
+  try { handler(event); } catch (error) { console.error(error); }
+};
+
+const source = new EventSource(url);
+// or source.onopen, if the server registers before it sends the response headers
+source.addEventListener('ready', guarded(() => follower.connected()));
+for (const kind of Object.keys(parsers) as AppEvent['kind'][]) {
+  source.addEventListener(kind, guarded((event) => {
+    const message = parsers[kind](event.data);
+    if (message) follower.receive(message);
+    else console.warn(`ignored a ${kind} event with an invalid payload`, event.data);
+  }));
+}
+// cleanup: source.close(); follower.dispose();
+```
+
+`kind` comes from the event name, never from the payload, so a payload can't change what an event means. A
+payload that doesn't fit never reaches `read`.
+
+### WebSocket: `@jasperoosthoek/tanstack-query-crud/socket`
+
+Install the optional peer dependency [websocket-ts](https://github.com/jjxxs/websocket-ts) (`npm i websocket-ts`).
+The main entry never imports it.
+
+**The hook** opens a socket and a follower while it's mounted. Mount it once per stream, near the root, under the
+`QueryClientProvider` and any `ResourceScopeProvider`:
+
+```tsx
+import { useFollowSocket } from '@jasperoosthoek/tanstack-query-crud/socket';
+
+export const LiveUpdates = () => {
+  useFollowSocket(socketUrl(), {
+    resources: [tasks, projects],
+    read: (message: { type?: string } | null) => (message?.type === 'changed' ? 'resync' : undefined),
+    waits: [3000],                    // optional; default 1, 2, 5, 10, then 30 s
+  });
+  return null;
+};
+```
+
+Its other options: `live` (as for `follow`), `scope` (default: the provider's), `ready` (`(message) => boolean`,
+the server's ready message; omitted: the open is the moment), `enabled` (default `true`), `onOpen(send)`,
+`onMessage(message, handled)` (every message but `ready`; `handled` says whether the follower did something with
+it), `onClose(code) => retry`, `onError`. It reconnects only when `url`, `scope` (by value), the `QueryClient` or
+`enabled` changes; new functions or arrays on a render don't reconnect.
+
+**The socket** alone, for streams that start outside React, a protocol of your own, or a stream without a follower:
+
+```ts
+import { connectSocket } from '@jasperoosthoek/tanstack-query-crud/socket';
+
+const socket = connectSocket(url, {
+  onOpen: (send) => send({ after: cursor }),     // every open
+  onMessage: (message) => {                      // parsed JSON; anything else is dropped
+    if (isReady(message)) { socket.settled(); follower.connected(); return; }
+    const handled = follower.receive(message);
+    handleOwn(message, handled);                 // the app still sees every message
+  },
+  onClose: (code) => code !== 4403,              // retry? default: not for 4000–4999
+  onError: (error) => console.error(error),      // a throw from a handler; the socket keeps running
+  waits: [500, 1000, 2000, 5000],
+});
+socket.send({ ping: 1 });   // JSON; false while not open (never queued)
+socket.settled();           // the connection works: the next close starts at the first wait again
+socket.stop();              // nothing runs or reconnects after this
+```
+
+The socket never settles by itself: call `settled()` when your server says the connection works. A protocol that
+must not skip a message whose handler threw stops in `onError` and reconnects from its own cursor.
+
+**Tests:** websocket-ts uses the global `WebSocket`, so set `globalThis.WebSocket` to a fake with
+`addEventListener`, `removeEventListener`, `send`, `close`, `readyState` and the `OPEN` constants, and drive its
+`open`, `message` and `close` events by hand.
+
+### Records: `live`
+
+A resource with `live` writes the records a stream carries into one client's cache, in one scope. Give it to the
+follower: `live: [tasks]`, or `live: [withContext(tasks, () => ({ mark: lastSnapshotSeq }))]` when `accept` needs a
+context (checked against `accept`'s type, read at each delivery). The follower binds it to its own client and
+scope and disposes it. A `live` resource isn't refreshed by `connected()` or a resync unless
+it's in `resources` too. Or bind it yourself:
 
 ```ts
 export const tasks = createResource<Task>()({
@@ -155,21 +318,52 @@ binding.dispose();
   invalidated unless `updatePage` handles the change.
 - `context` is required when `accept` takes a context that can't be `undefined`.
 - After `dispose()` nothing is written, also when it is called from one of the consumer's callbacks during a write.
-- HTTP writes of the same records (refetches, bootstraps) don't go through `accept`. A consumer that needs "a newer
-  event beats an older response" routes those writes through the same rule.
+- **HTTP and records aren't ordered.** HTTP writes of the same records (refetches, bootstraps) don't go through
+  `accept`: a refetch that read the server before a record can land after it and overwrite it, and the older data
+  then looks fresh (not invalidated) until the next refresh. The follower doesn't repair this. A consumer that
+  needs "a newer event beats an older response" routes those writes through the same rule (epochs, versions,
+  deletion memory), as its own policy.
+
+### The server's part
+
+The library can't make a stream current on its own. Your server:
+
+- **is ready when it says so:** it sends `ready` after registering the client, on every connection, or registers
+  before the client sees the open. For a WebSocket, register before `accept()`. For SSE, registering inside a
+  streaming body doesn't prove it happened before the response headers: send a `ready` event;
+- **announces every write,** after its commit, never before: its own writes too, and writes by other processes (a
+  CLI, a worker). What isn't announced, no client can follow;
+- **merges bursts** (e.g. 200 ms) of interchangeable notices only, never events that carry history;
+- **WebSocket:** refuses foreign origins in the handshake, and a missing session or permission after the open with
+  a documented 4000–4999 close code;
+- **lets itself stop with streams open** (uvicorn: `timeout_graceful_shutdown`), or Ctrl+C and reloads hang.
+
+### Moving an existing stream over
+
+- Keep today's reconnect timing with `waits` (the default grows from 1 to 30 s).
+- The default `onClose` stops on 4000–4999: pass your own to keep retrying a code.
+- Pass `ready` when your server sends one; otherwise the open counts, and retries start over too early.
+- Don't put data a replayed stream or your own policy keeps current in `resources`.
+- Handle every message you need in `onMessage`: `handled` is information, not ownership.
+- **Local clones:** an alias of the package to this repository's `src/` folder resolves `/socket` by itself; an
+  alias to the file `src/index.ts` needs a second one, `@jasperoosthoek/tanstack-query-crud/socket` →
+  `src/socket/index.ts`.
 
 ## Security boundary
 
-The library puts data into a cache. It never authenticates, authorizes or owns a connection. A consumer with logins
-checks the following.
+The library puts data into a cache. It never authenticates or authorizes. The main entry owns no connection; the
+`/socket` subpath owns one WebSocket per stream and its reconnect timer, but the URL, the cookies and the first
+message are yours. A consumer with logins checks the following.
 
 - **HTTP:** the library calls your axios instance (or caller), so its cookies, credentials and interceptors (CSRF,
   version headers) apply to `run`, `fetch` and `request` as to the hooks. The library handles no tokens.
-- **Streams:** a `live` binding only applies the messages it is handed. Your transport must:
+- **Streams:** a follower or a `live` binding only applies the messages it is handed. Your transport must:
   - authenticate each connection with the same session and permission rules as the HTTP API (for a WebSocket,
     check `Origin` too);
   - send each user only what that user may read, never a global broadcast filtered by scope in the browser;
-  - end the connection on logout, session expiry or an identity change.
+  - end the connection on logout, session expiry or an identity change;
+  - refuse a missing session or permission after the open, with a close code: a refusal in the WebSocket handshake
+    looks like a network failure to the browser, and is retried.
 - **Headers on a stream:** native `EventSource` doesn't go through axios and takes only `withCredentials` (cookies).
   Neither it nor a browser `WebSocket` handshake can set request headers. Put a non-secret value (an API version)
   in the URL or a first message, or read the stream with `fetch`. Never put a secret (a token, a CSRF value) in a
@@ -185,12 +379,16 @@ checks the following.
   Mutations don't retry by default and pause only while offline, so you meet this only by opting into retries or by
   switching identity while offline.
 - **An identity change, in this order:**
-  1. `dispose()` the binding and close the old stream;
+  1. `dispose()` the follower or binding and stop the old stream: `follower.dispose()` and `socket.stop()` take
+     effect when they return. The hook gives no such moment: unmounting it or `enabled: false` stops it when React
+     runs the cleanup, after the commit, and nothing tells you when. When step 4 must not start before the old
+     stream is stopped, use `follow` and `connectSocket` directly. Either way the browser finishes closing the
+     socket later: ending the old identity's connection on the identity change is the server's job;
   2. stop starting new work for the old identity;
   3. wait until nothing old is in flight (below);
   4. change the identity on the server;
   5. switch the provider to the new scope;
-  6. bootstrap, and open a new, newly authorized stream.
+  6. bootstrap, and open a new, newly authorized stream (mount the hook again, or `enabled: true`).
 
   Unscoped consumers that clear selected queries instead can see a late answer of the old identity reappear: move to
   scopes before you stream.
@@ -208,7 +406,7 @@ checks the following.
   on your stream, a `BroadcastChannel` or `storage` event, an identity and generation the server returns with its
   answers) and run the same sequence. The server authorizes every request by the identity current at the server,
   never by what the client believes.
-- **Ordering:** `accept` is where stale changes are rejected; see Live updates for HTTP writes of the same records.
+- **Ordering:** `accept` is where stale changes are rejected; see Following a stream, Records, for HTTP writes of the same records.
 - **Secrets:** a mutation keeps its variables in the mutation cache, and an axios error keeps the request body. Send
   secrets through `request` only.
 

@@ -158,15 +158,21 @@ follower.receive(message);   // true when it invalidated, resynced or delivered 
 follower.dispose();          // later calls do nothing
 ```
 
+A follower may live as long as your transport, across reconnects; call `connected()` on each one. The hook
+creates one per connection instead, so each open uses the latest `resources` and `live`.
+
 - A notice-only app needs nothing else: no versions, no `live`.
 - **What a refresh covers.** A resource covers every key under `resource.keys.all()`: lists with all their
   parameters, details, the single entry, and named reads with the default key. A named read with its own `key()`
   is covered only when that key starts with the resource's name; otherwise add its prefix as a key:
   `resources: [tasks, ['reports']]`. Keys from `read` and key entries are unscoped (`tasks.keys.list()`, no scope
   argument): the follower adds its scope. A key that's already scoped matches nothing.
-- **A fetch already running at a refresh** may have read the server before the change. TanStack Query joins a
-  running first load instead of restarting it, so the follower invalidates such a query again once that fetch
-  settles. Running fetches are never cancelled: an awaited read still resolves.
+- **Without `createResource`:** give key prefixes only, `resources: [['studio']]`, and start your `useQuery` keys
+  with them.
+- **A fetch already running at a refresh** may have read the server before the change. TanStack Query aborts and
+  restarts it when the query is active and has data. Otherwise (a first load, or no observer) it joins the
+  running fetch, and the follower invalidates that query again once the fetch settles. An awaited read resolves
+  either way, with the restarted fetch's data or the joined one's.
 - `read`, `select` and `accept` may throw: the follower doesn't catch it, the transport does.
 
 What happens after a refresh is TanStack Query's own behaviour:
@@ -273,7 +279,8 @@ socket.stop();              // nothing runs or reconnects after this
 ```
 
 The socket never settles by itself: call `settled()` when your server says the connection works. A protocol that
-must not skip a message whose handler threw stops in `onError` and reconnects from its own cursor.
+must not skip a message whose handler threw stops in `onError` and reconnects from its own cursor; move that
+cursor only after a message is fully applied, and make replayed effects safe to repeat.
 
 **Tests:** websocket-ts uses the global `WebSocket`, so set `globalThis.WebSocket` to a fake with
 `addEventListener`, `removeEventListener`, `send`, `close`, `readyState` and the `OPEN` constants, and drive its
@@ -305,7 +312,7 @@ export const tasks = createResource<Task>()({
 });
 
 const binding = tasks.live.bind({ queryClient, scope, context: () => ({ mark: lastSnapshotSeq }) });
-socket.onmessage = (e) => binding.deliver(JSON.parse(e.data));
+nativeSocket.onmessage = (e) => binding.deliver(JSON.parse(e.data));   // a browser WebSocket; or in connectSocket's onMessage
 // On close, logout or a scope change:
 binding.dispose();
 ```
@@ -347,7 +354,8 @@ The library can't make a stream current on its own. Your server:
 - Handle every message you need in `onMessage`: `handled` is information, not ownership.
 - **Local clones:** an alias of the package to this repository's `src/` folder resolves `/socket` by itself; an
   alias to the file `src/index.ts` needs a second one, `@jasperoosthoek/tanstack-query-crud/socket` →
-  `src/socket/index.ts`.
+  `src/socket/index.ts`. Resolve the peers (`@tanstack/react-query`, `@tanstack/query-core`, `axios`, React) from
+  your app, e.g. with Vite's `dedupe`: two copies of TanStack Query don't share a `QueryClientProvider`.
 
 ## Security boundary
 

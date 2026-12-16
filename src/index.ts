@@ -25,6 +25,10 @@ export type { ResourceScopeProviderProps } from './scope';
 // Live updates: changes the consumer receives, written to one client and scope
 export type { Live, LiveBinding, LiveBindOptions, LiveChange, LiveConfig, LiveDestination } from './live';
 
+// Following a stream: refresh what a server's notices name, for any transport
+export { follow, withContext } from './follow';
+export type { FollowedLive, FollowedResource, Follower, FollowOptions, Reading } from './follow';
+
 export { createAxiosCaller } from './adapters/axios';
 
 export { runInvalidation } from './invalidation';
